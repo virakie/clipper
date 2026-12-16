@@ -69,6 +69,12 @@ pub fn foreground_game(cfg: &Config) -> Option<Target> {
         if matches!(class(hwnd).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "ClipperHiddenWindow") {
             return None;
         }
+        // overlays (NVIDIA Alt+Z, Steam, Game Bar...) are fullscreen tool or
+        // click-through windows that never take focus; games never are
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) != 0 {
+            return None;
+        }
         let mut r = RECT::default();
         GetWindowRect(hwnd, &mut r).ok()?;
         let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -83,7 +89,10 @@ pub fn foreground_game(cfg: &Config) -> Option<Target> {
         let t = target(hwnd);
         // Python tools (screenshot overlays like Giffer's fullscreen "tk"
         // window) are never games, whatever the exclude list says
-        let script = matches!(t.exe.as_str(), "python.exe" | "pythonw.exe");
+        let script = matches!(
+            t.exe.as_str(),
+            "python.exe" | "pythonw.exe" | "nvidia overlay.exe" | "nvidia share.exe" | "gameoverlayui.exe" | "gamebar.exe"
+        );
         if t.exe.is_empty() || script || t.pid == std::process::id() || cfg.exclude.iter().any(|e| *e == t.exe) {
             return None;
         }
