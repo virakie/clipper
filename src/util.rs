@@ -70,3 +70,28 @@ pub fn log(msg: impl AsRef<str>) {
 pub fn now_ms() -> u64 {
     (now_100ns() / 10_000) as u64
 }
+
+/// Reserve a private scratch path. Only remove the file we created.
+pub struct Scratch(pub PathBuf);
+
+impl Scratch {
+    pub fn new(dir: &std::path::Path, suffix: &str) -> Result<Self, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let p = dir.join(format!(".clipper-{}-{}-{id}.{suffix}", std::process::id(), now_100ns()));
+            match std::fs::File::create_new(&p) {
+                Ok(_) => return Ok(Self(p)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("{}: {e}", p.display())),
+            }
+        }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}

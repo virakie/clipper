@@ -9,16 +9,15 @@
 
 use std::collections::VecDeque;
 use std::io::Read;
-use std::os::windows::process::CommandExt;
+use crate::media::{adopt, ffmpeg_command_at as cmd};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::{MMTIME, TIME_SAMPLES};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RATE: u32 = 48_000;
 const QUEUE_MAX: usize = 24;
 
@@ -39,12 +38,6 @@ pub struct Player {
     audio: bool,
     began: Instant,
     children: Arc<Mutex<Vec<Child>>>,
-}
-
-fn cmd(exe: &Path) -> Command {
-    let mut c = Command::new(exe);
-    c.creation_flags(CREATE_NO_WINDOW);
-    c
 }
 
 impl Player {
@@ -68,6 +61,7 @@ impl Player {
             .stderr(Stdio::null())
             .spawn()
         {
+            adopt(&c);
             let mut out = c.stdout.take().unwrap();
             children.lock().unwrap().push(c);
             let (stop2, frames2, done2) = (stop.clone(), frames.clone(), video_done.clone());
@@ -106,6 +100,7 @@ impl Player {
                 .stderr(Stdio::null())
                 .spawn()
         {
+            adopt(&c);
             let out = c.stdout.take().unwrap();
             children.lock().unwrap().push(c);
             has_audio = true;

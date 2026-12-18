@@ -4,11 +4,39 @@
 use crate::util::{exe_dir, log};
 use std::path::PathBuf;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Profile {
+    pub height: u32,
+    pub fps: u32,
+    pub seconds: u32,
+}
+
+impl Profile {
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut parts = text.split_whitespace();
+        let height = parts.next()?.parse().ok()?;
+        let fps = parts.next()?.parse().ok()?;
+        let seconds = parts.next()?.parse().ok()?;
+        if parts.next().is_some() || !(240..=4320).contains(&height)
+            || !(10..=360).contains(&fps) || !(5..=MAX_SECONDS).contains(&seconds) {
+            return None;
+        }
+        Some(Self { height, fps, seconds })
+    }
+
+    pub fn persist(self, exe: &str) {
+        set_value(&format!("profile.{exe}"), &format!("{} {} {}", self.height, self.fps, self.seconds));
+    }
+}
+
 pub struct Config {
+    pub profiles: std::collections::BTreeMap<String, Profile>,
+    pub encoder: crate::encoder::Encoder,
     /// "auto" looks next to clipper.exe, then scoop, then PATH
     pub ffmpeg: PathBuf,
     pub output_dir: PathBuf,
     pub seconds: u32,
+    pub video_mib: u32,
     pub fps: u32,
     /// output lines (1080 = 1080p); never above the source
     pub height: u32,
@@ -50,7 +78,7 @@ pub struct Config {
 }
 
 /// Look settings the window may store.
-pub const PREF_KEYS: [&str; 3] = ["view", "trim_mb", "trim_codec"];
+pub const PREF_KEYS: [&str; 4] = ["view", "trim_mb", "trim_codec", "save_notice"];
 
 const DEFAULT_EXCLUDE: &str = "explorer.exe, chrome.exe, msedge.exe, firefox.exe, helium.exe, \
 brave.exe, opera.exe, mpv.exe, vlc.exe, mpc-hc64.exe, potplayermini64.exe, obs64.exe, resolve.exe, \
@@ -95,6 +123,7 @@ fn default_text() -> String {
          output_dir = {out}\n\
          # Clip length in seconds\n\
          seconds = 120\n\
+         video_mib = 1024\n\
          fps = 60\n\
          # output lines: 1080 = 1080p (never above the screen or game window)\n\
          height = 1080\n\
@@ -142,8 +171,11 @@ impl Config {
         let text = std::fs::read_to_string(&path).unwrap_or_else(|_| default_text());
         let mut c = Config {
             ffmpeg: find_ffmpeg(),
+            encoder: Default::default(),
+            profiles: Default::default(),
             output_dir: default_out(),
             seconds: 120,
+            video_mib: 1024,
             fps: 60,
             height: 1080,
             qp: 21,
@@ -180,6 +212,12 @@ impl Config {
             let num = |d: u32| v.parse::<u32>().unwrap_or(d);
             let on = matches!(v.to_lowercase().as_str(), "on" | "true" | "1" | "yes");
             match k {
+                k if k.starts_with("profile.") => {
+                    if let Some(profile) = Profile::parse(v) {
+                        c.profiles.insert(k[8..].to_lowercase(), profile);
+                    }
+                }
+                "encoder" => c.encoder = crate::encoder::Encoder::parse(v).unwrap_or_default(),
                 "ffmpeg" => {
                     if !v.eq_ignore_ascii_case("auto") && !v.is_empty() {
                         c.ffmpeg = PathBuf::from(v)
@@ -187,6 +225,7 @@ impl Config {
                 }
                 // relative = inside Clipper's folder, so the folder can move
                 "output_dir" => c.output_dir = exe_dir().join(v),
+                "video_mib" => c.video_mib = num(1024).clamp(64, 16384),
                 "seconds" => c.seconds = num(120).clamp(5, MAX_SECONDS),
                 "fps" => c.fps = num(60).clamp(10, 360),
                 "height" => c.height = num(1080).clamp(240, 4320),
@@ -251,5 +290,13 @@ pub fn set_value(key: &str, value: &str) {
     }
     if let Err(e) = std::fs::write(&path, lines.join("\r\n") + "\r\n") {
         log(format!("could not save {key}: {e}"));
+    }
+}
+
+#[test]
+fn profile_values_are_bounded() {
+    assert_eq!(Profile::parse("1440 120 60"), Some(Profile { height: 1440, fps: 120, seconds: 60 }));
+    for bad in ["off", "1080 60", "0 60 10", "720 0 5", "720 60 901", "1080 60 10 extra"] {
+        assert_eq!(Profile::parse(bad), None);
     }
 }

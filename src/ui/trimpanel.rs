@@ -18,6 +18,7 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTask
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::*;
 
+pub(super) const WM_WAVE: u32 = WM_APP + 22;
 pub(super) const WM_TRIM_FRAME: u32 = WM_APP + 20;
 pub(super) const WM_TRIM_EXPORT: u32 = WM_APP + 21;
 pub(super) const TIMER_PLAY: usize = 7;
@@ -55,14 +56,26 @@ pub(super) struct Trim {
     pub exporting: bool,
     pub progress: f32,
     pub prefs_loaded: bool,
+    pub wave_job: Arc<crate::media::Operation>,
+    wave: Arc<Mutex<Vec<f32>>>,
 }
 
-/// Latest-wins frame grabber: scrubbing fires many requests, only the newest
-/// is decoded, so the preview never lags behind the mouse.
+/// Coalesce pending requests and discard obsolete decoder results.
+enum Request {
+    Probe(PathBuf),
+    Frame(PathBuf, f64, u32, u32, bool),
+    Stop,
+}
+
+enum Reply {
+    Probe(PathBuf, Result<trim::Probe, String>),
+    Frame((u32, u32, Vec<u8>)),
+}
+
 pub(super) struct FrameWorker {
-    req: Mutex<Option<(PathBuf, f64, u32, u32)>>,
+    req: Mutex<Option<Request>>,
     cv: Condvar,
-    out: Mutex<Option<(u32, u32, Vec<u8>)>>,
+    out: Mutex<Option<Reply>>,
     hwnd: AtomicIsize,
 }
 
@@ -70,19 +83,53 @@ impl FrameWorker {
     pub fn start(ffmpeg: PathBuf) -> Arc<FrameWorker> {
         let fw = Arc::new(FrameWorker { req: Mutex::new(None), cv: Condvar::new(), out: Mutex::new(None), hwnd: AtomicIsize::new(0) });
         let w = fw.clone();
+        let mut preview = trim::preview::Preview::default();
         std::thread::spawn(move || loop {
             let job = {
                 let mut r = w.req.lock().unwrap();
                 while r.is_none() {
-                    r = w.cv.wait(r).unwrap();
+                    if preview.active() {
+                        let (guard, timeout) = w.cv.wait_timeout(r, std::time::Duration::from_secs(2)).unwrap();
+                        r = guard;
+                        if timeout.timed_out() && r.is_none() {
+                            drop(r);
+                            preview.finish_drag();
+                            r = w.req.lock().unwrap();
+                        }
+                    } else {
+                        r = w.cv.wait(r).unwrap();
+                    }
                 }
                 r.take().unwrap()
             };
-            if let Ok(f) = trim::frame(&ffmpeg, &job.0, job.1, job.2, job.3) {
-                *w.out.lock().unwrap() = Some(f);
-                unsafe {
-                    let _ = PostMessageW(Some(HWND(w.hwnd.load(Ordering::SeqCst) as *mut _)), WM_TRIM_FRAME, WPARAM(0), LPARAM(0));
+            let dragging = matches!(&job, Request::Frame(_, _, _, _, true));
+            let reply = match job {
+                Request::Probe(path) => {
+                    preview = trim::preview::Preview::default();
+                    let result = trim::probe(&ffmpeg, &path);
+                    Reply::Probe(path, result)
                 }
+                Request::Stop => break,
+                Request::Frame(path, t, width, height, dragging) => {
+                    let frame = if dragging {
+                        preview.sample(&ffmpeg, &path, t, width, height)
+                    } else {
+                        preview.finish_drag();
+                        trim::frame(&ffmpeg, &path, t, width, height).ok()
+                    };
+                    let Some(frame) = frame else { continue };
+                    Reply::Frame(frame)
+                }
+            };
+            // While moving, show the latest completed sample even if the
+            // mouse outruns decoding. Release and source changes take priority.
+            let pending = w.req.lock().unwrap();
+            let moving = matches!(pending.as_ref(), Some(Request::Frame(_, _, _, _, true)));
+            if pending.is_some() && !(dragging && moving) { continue; }
+            *w.out.lock().unwrap() = Some(reply);
+            drop(pending);
+            unsafe {
+                let _ = PostMessageW(Some(HWND(w.hwnd.load(Ordering::SeqCst) as *mut _)), WM_TRIM_FRAME, WPARAM(0), LPARAM(0));
             }
         });
         fw
@@ -90,18 +137,24 @@ impl FrameWorker {
     pub fn set_hwnd(&self, h: HWND) {
         self.hwnd.store(h.0 as isize, Ordering::SeqCst);
     }
-    fn request(&self, file: &Path, t: f64, w: u32, h: u32) {
-        *self.req.lock().unwrap() = Some((file.to_path_buf(), t, w, h));
-        self.cv.notify_one();
+    pub(super) fn stop(&self) {
+        self.request(Request::Stop);
     }
-    pub fn take(&self) -> Option<(u32, u32, Vec<u8>)> {
-        self.out.lock().unwrap().take()
+
+    fn request(&self, job: Request) {
+        let mut pending = self.req.lock().unwrap();
+        if !matches!(&job, Request::Frame(_, _, _, _, true)) {
+            *self.out.lock().unwrap() = None;
+        }
+        *pending = Some(job);
+        self.cv.notify_one();
     }
 }
 
 /// Export progress / result shared with the export thread.
 #[derive(Default)]
 pub(super) struct ExportState {
+    pub op: Arc<crate::media::Operation>,
     pub progress: f32,
     pub done: Option<Result<(PathBuf, u64), String>>,
 }
@@ -196,10 +249,30 @@ impl Inner {
 
     pub(super) fn trim_load(&self, file: PathBuf) {
         self.stop_play();
-        match trim::probe(&self.ffmpeg, &file) {
+        {
+            let mut t = self.trim.borrow_mut();
+            if t.exporting { return; }
+            t.open = true;
+            t.file = None;
+            t.probe = None;
+            t.frame = None;
+            t.bitmap = None;
+            t.saved = None;
+            t.wave_job.cancel();
+            t.wave_job = Arc::default();
+            t.wave = Arc::default();
+            t.status = "Opening video...".into();
+        }
+        self.frames.request(Request::Probe(file));
+        self.trim_place_mb();
+        self.resize_for_view();
+        self.invalidate();
+    }
+
+    fn probe_arrived(&self, file: PathBuf, result: Result<trim::Probe, String>) {
+        match result {
             Ok(p) => {
                 let mut t = self.trim.borrow_mut();
-                t.open = true;
                 t.in_t = 0.0;
                 t.out_t = p.dur;
                 t.head = 0.0;
@@ -208,6 +281,19 @@ impl Inner {
                 t.bitmap = None;
                 t.saved = None;
                 t.status.clear();
+                if p.audio {
+                    let (exe, path, dur) = (self.ffmpeg.clone(), file.clone(), p.dur);
+                    let (job, wave) = (t.wave_job.clone(), t.wave.clone());
+                    let hwnd = self.hwnd.get().0 as isize;
+                    std::thread::spawn(move || {
+                        if let Ok(peaks) = trim::waveform::read(&exe, &path, dur, &job) {
+                            *wave.lock().unwrap() = peaks;
+                            unsafe {
+                                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_WAVE, WPARAM(0), LPARAM(0));
+                            }
+                        }
+                    });
+                }
                 t.probe = Some(p);
                 t.file = Some(file);
                 drop(t);
@@ -216,7 +302,6 @@ impl Inner {
             }
             Err(e) => {
                 let mut t = self.trim.borrow_mut();
-                t.open = true;
                 t.status = format!("Can't open that file: {e}");
             }
         }
@@ -256,18 +341,23 @@ impl Inner {
     pub(super) fn request_frame(&self) {
         let (head, file) = {
             let t = self.trim.borrow();
-            (t.head, t.file.clone())
+            let last = t.probe.as_ref().map(|p| (p.dur - 1.0 / p.fps).max(0.0)).unwrap_or(t.head);
+            (t.head.min(last), t.file.clone())
         };
         let Some(file) = file else { return };
         let (w, h) = self.preview_size();
-        self.frames.request(&file, head, w, h);
+        self.frames.request(Request::Frame(file, head, w, h, self.drag.get() != Drag::None));
     }
 
     pub(super) fn frame_arrived(&self) {
         if self.player.borrow().is_some() {
             return; // playback owns the picture
         }
-        if let Some(f) = self.frames.take() {
+        let reply = self.frames.out.lock().unwrap().take();
+        if let Some(Reply::Probe(path, result)) = reply {
+            return self.probe_arrived(path, result);
+        }
+        if let Some(Reply::Frame(f)) = reply {
             let mut t = self.trim.borrow_mut();
             t.frame = Some(f);
             t.bitmap = None; // rebuilt on the next paint
@@ -412,6 +502,7 @@ impl Inner {
             self.replan();
         }
         self.drag.set(Drag::None);
+        self.request_frame();
         self.invalidate();
     }
 
@@ -435,20 +526,32 @@ impl Inner {
         if self.trim.borrow().probe.is_none() || !self.trim.borrow().open {
             return false;
         }
+        if vk == VK_ESCAPE.0 && self.trim.borrow().exporting {
+            self.cancel_export();
+            return true;
+        }
+        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
         match vk {
             0x20 => self.play_pause(),
             0x50 => self.play_selection(),  // P
             0x49 => self.set_in_out(false), // I
             0x4F => self.set_in_out(true),  // O
-            v if v == VK_LEFT.0 || v == VK_RIGHT.0 => {
+            v if [VK_LEFT.0, VK_RIGHT.0, VK_HOME.0, VK_END.0].contains(&v) => {
                 self.stop_play();
                 {
                     let mut t = self.trim.borrow_mut();
                     let fps = t.probe.as_ref().map(|p| p.fps).unwrap_or(60.0);
                     let step = if shift { 1.0 } else { 1.0 / fps };
                     let dur = t.probe.as_ref().map(|p| p.dur).unwrap_or(0.0);
-                    t.head = (t.head + if v == VK_LEFT.0 { -step } else { step }).clamp(0.0, dur);
+                    t.head = match v {
+                        v if v == VK_HOME.0 => 0.0,
+                        v if v == VK_END.0 => dur,
+                        v if ctrl && v == VK_LEFT.0 => t.in_t,
+                        _ if ctrl => t.out_t,
+                        v if v == VK_LEFT.0 => t.head - step,
+                        _ => t.head + step,
+                    }.clamp(0.0, dur);
                 }
                 self.request_frame();
                 self.invalidate();
@@ -469,14 +572,30 @@ impl Inner {
             Hit::TPlayPause => self.play_pause(),
             Hit::TPreview => self.play_selection(),
             Hit::Codec => {
-                let next = if self.trim.borrow().codec == Some(Codec::H264) { Codec::Av1 } else { Codec::H264 };
+                let current = self.trim.borrow().codec.unwrap_or(Codec::Av1);
+                let options = [
+                    (Codec::Av1, "AV1 · CPU · compact"),
+                    (Codec::H264, "H.264 · CPU · two passes"),
+                    (Codec::GpuH264, "H.264 · NVIDIA NVENC"),
+                    (Codec::GpuAv1, "AV1 · NVIDIA NVENC"),
+                ];
+                let items = [
+                    Menu::List(options.into_iter().map(|(c, text)| (c.key().into(), text.into(), c == current)).collect()),
+                    Menu::Sep,
+                    Menu::List(vec![("copy".into(), "Instant copy… (no size limit)".into(), false)]),
+                    Menu::Disabled("Starts at the preceding keyframe".into()),
+                ];
+                let Some(choice) = self.popup(&items, trim_layout(Hit::Codec, self.trim_y0())) else { return };
+                if choice == "copy" { return self.export(true); }
+                let next = Codec::parse(&choice);
                 self.trim.borrow_mut().codec = Some(next);
                 send(self.owner, format!("pref trim_codec {}", next.key()));
                 self.replan();
                 self.invalidate();
             }
             Hit::Plan => self.plan_menu(),
-            Hit::Export => self.export(),
+            Hit::Export if self.trim.borrow().exporting => self.cancel_export(),
+            Hit::Export => self.export(false),
             Hit::TStatus => {
                 if let Some(p) = self.trim.borrow().saved.clone() {
                     let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{}", p.display())).spawn();
@@ -544,7 +663,15 @@ impl Inner {
         }
     }
 
-    fn export(&self) {
+    fn cancel_export(&self) {
+        let op = self.export_state.lock().unwrap().op.clone();
+        if op.cancel() {
+            self.trim.borrow_mut().status = "Cancelling export…".into();
+            self.invalidate();
+        }
+    }
+
+    fn export(&self, copy: bool) {
         self.stop_play();
         let (file, plan, probe, a, b, target) = {
             let t = self.trim.borrow();
@@ -568,7 +695,9 @@ impl Inner {
         }
         crate::util::log(format!("trim: exporting {:.2}-{:.2} s as {}", a, b, plan.describe()));
         let shared = self.export_state.clone();
-        *shared.lock().unwrap() = ExportState::default();
+        let state = ExportState::default();
+        let op = state.op.clone();
+        *shared.lock().unwrap() = state;
         let hwnd = self.hwnd.get().0 as isize;
         let ffmpeg = self.ffmpeg.clone();
         std::thread::spawn(move || {
@@ -579,7 +708,11 @@ impl Inner {
                 shared.lock().unwrap().progress = f;
                 post();
             };
-            let r = trim::export(&ffmpeg, &file, a, b, &plan, probe.fps, target, &dst, &progress);
+            let r = if copy {
+                trim::copy_selection(&ffmpeg, &file, a, b, &dst, &op, &progress)
+            } else {
+                trim::export(&ffmpeg, &file, a, b, &plan, probe.fps, target, &dst, &op, &progress)
+            };
             crate::util::log(format!("trim export {} -> {:?}", dst.display(), r.as_ref().map(|s| *s)));
             shared.lock().unwrap().done = Some(r.map(|s| (dst, s)));
             post();
@@ -602,6 +735,7 @@ impl Inner {
                     t.saved = Some(path);
                     crate::save::play(r"C:\Windows\Media\Speech On.wav");
                 }
+                Err(e) if e == crate::media::CANCELLED => t.status = "Export cancelled".into(),
                 Err(e) => t.status = format!("Export failed: {e}"),
             }
         }
@@ -710,6 +844,18 @@ impl Inner {
             let (xi, xo) = (xf(t.in_t), xf(t.out_t));
             g.brush.SetColor(&D2D1_COLOR_F { a: 0.35, ..p.rec });
             g.rt.FillRectangle(&rect(xi, tl.top + 1.0, xo - xi, tl.bottom - tl.top - 2.0), &g.brush);
+            {
+                let wave = t.wave.lock().unwrap();
+                let mid = (tl.top + tl.bottom) * 0.5;
+                let step = (tl.right - tl.left - 4.0) / wave.len().max(1) as f32;
+                for (i, level) in wave.iter().enumerate() {
+                    let x = tl.left + 2.0 + (i as f32 + 0.5) * step;
+                    let height = (level * 12.0).max(0.5);
+                    let color = if x >= xi && x <= xo { p.text } else { p.sub };
+                    g.brush.SetColor(&D2D1_COLOR_F { a: 0.66, ..color });
+                    g.rt.FillRectangle(&rect(x - step * 0.5, mid - height, step, height * 2.0), &g.brush);
+                }
+            }
             g.brush.SetColor(&p.rec);
             for x in [xi, xo] {
                 g.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(x - 3.0, tl.top - 3.0, 6.0, tl.bottom - tl.top + 6.0), radiusX: 2.0, radiusY: 2.0 }, &g.brush);
@@ -778,13 +924,16 @@ impl Inner {
                 g.brush.SetColor(&p.rec);
                 g.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(er.left, er.top, (er.right - er.left) * t.progress, er.bottom - er.top), radiusX: 5.0, radiusY: 5.0 }, &g.brush);
             }
-            let label = if t.exporting { format!("{:.0}%", t.progress * 100.0) } else { "Export".into() };
+            let label: String = if t.exporting { "Cancel".into() } else { "Export".into() };
             self.text_at(g, &label, &self.text_c, er, rgb(255, 255, 255));
 
-            // status: only after an export, or on errors
-            if !t.status.is_empty() {
+            if t.status.is_empty() {
+                self.text_at(g, "← →  Frame     Shift  1 sec     Ctrl  In / Out     Home / End  Clip edges",
+                    &self.small, trim_layout(Hit::TStatus, y0), p.sub);
+            } else {
                 let sc = if t.saved.is_some() && self.hover.get() == Hit::TStatus { p.text } else { p.sub };
-                self.text_at(g, &t.status, &self.small, trim_layout(Hit::TStatus, y0), sc);
+                let message = if t.exporting { format!("{:.0}%   {}", t.progress * 100.0, t.status) } else { t.status.clone() };
+                self.text_at(g, &message, &self.small, trim_layout(Hit::TStatus, y0), sc);
             }
 
             // hover tooltips (drawn last so they sit on top)
@@ -795,6 +944,7 @@ impl Inner {
                 Hit::TPreview => {
                     self.tooltip(g, ps, "Play selection", &["P"]);
                 }
+                Hit::Export if t.exporting => { self.tooltip(g, er, "Cancel export", &["Esc"]); }
                 Hit::Timeline if self.drag.get() == Drag::None => {
                     self.tooltip(g, rect(tl.right - 1.0, tl.top, 1.0, 1.0), "Step one frame", &["\u{2190}", "\u{2192}"]);
                 }

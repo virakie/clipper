@@ -37,11 +37,20 @@ pub static QUEUE: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 #[derive(Clone, Default)]
 pub struct UiState {
     pub capturing: bool,
+    pub encoder: crate::encoder::Encoder,
+    pub testing: Option<crate::encoder::Encoder>,
+    pub game: String,
+    pub custom: bool,
     pub mode: String,
     pub what: String,
     pub buffer: f64,
     pub seconds: u32,
     pub mb: f64,
+    pub delivery: Option<(f64, f64)>,
+    pub limited: bool,
+    pub budget: u32,
+    pub pending: usize,
+    pub save_notice: bool,
     pub audio: String,
     pub device: String,
     pub devices: Vec<String>,
@@ -228,7 +237,6 @@ struct Inner {
     edit_brush: Cell<HBRUSH>,
     edit_proc: Cell<isize>,
     flash_until: Cell<u64>,
-    last_seen: RefCell<String>,
     small_c: IDWriteTextFormat,
     small_r: IDWriteTextFormat,
     // trimmer
@@ -313,7 +321,7 @@ fn short_name(n: &str, all: &[String]) -> String {
     if all.iter().filter(|m| m.split(" (").next() == Some(s)).count() == 1 { s.into() } else { n.into() }
 }
 
-fn send(owner: HWND, cmd: impl Into<String>) {
+pub(crate) fn send(owner: HWND, cmd: impl Into<String>) {
     QUEUE.lock().unwrap().push_back(cmd.into());
     unsafe {
         let _ = PostMessageW(Some(owner), crate::WM_UI_CMD, WPARAM(0), LPARAM(0));
@@ -485,6 +493,8 @@ impl Inner {
                 let mic = if st.mic_on { st.mic_level_text.as_str() } else { "off" };
                 let status = if st.mode == "off" {
                     "Not recording".to_string()
+                } else if st.capturing && st.delivery.is_some_and(|(_, age)| age >= 2.0) {
+                    "Waiting for video frames · see Recording diagnostics".into()
                 } else if st.capturing {
                     format!(
                         "{}p{}  ·  {:.0} MB  ·  Sound {}  ·  Mic {}",
@@ -499,7 +509,7 @@ impl Inner {
                 };
                 // a shortcut another app owns or a failed save is worth more
                 let (status, sc) = if !st.hotkey_error.is_empty() {
-                    (format!("{} taken by another app (Menu > Shortcuts)", st.hotkey_error), p.rec)
+                    (format!("{} taken by another app (Menu > Change Shortcuts)", st.hotkey_error), p.rec)
                 } else if !st.last.is_empty() && !st.last_ok {
                     (st.last.clone(), p.rec)
                 } else {
@@ -903,6 +913,40 @@ fn main_menu(st: &UiState) -> Vec<Menu> {
         })
         .collect();
     vec![
+        Menu::Sub("Recording diagnostics".into(), vec![
+            Menu::Disabled(st.what.clone()),
+            Menu::Disabled(if st.capturing {
+                match st.delivery {
+                    Some((_, age)) if age >= 1.0 => format!("No new encoded frame for {age:.1} s"),
+                    Some((fps, _)) => format!("{}  ·  {fps:.1} fps delivered  ·  {} fps target", st.encoder.label(), st.cur_fps),
+                    None => "Waiting for the first frame".into(),
+                }
+            } else { "Capture inactive".into() }),
+            Menu::Disabled(format!("Replay  ·  {:.1} s buffered  ·  {} s requested", st.buffer, st.seconds)),
+            Menu::Disabled(format!("Video  ·  {:.0} / {} MiB{}", st.mb, st.budget,
+                if st.limited && st.buffer < st.seconds as f64 { "  ·  memory limit reached" } else { "" })),
+            Menu::Disabled(format!("Sound {}  ·  Mic {}  ·  {} saves pending", st.level_text,
+                if st.mic_on { &st.mic_level_text } else { "off" }, st.pending)),
+        ]),
+        Menu::Item(format!("pref save_notice {}", if st.save_notice { "off" } else { "on" }),
+            "Notify when a clip is saved".into(), st.save_notice),
+        Menu::Sep,
+        Menu::Sub("Recording encoder".into(), vec![
+            Menu::Disabled("Switching restarts the replay buffer".into()),
+            Menu::List(crate::encoder::Encoder::ALL.into_iter().map(|enc|
+                (format!("encoder {}", enc.key()), enc.label().into(), enc == st.encoder)).collect()),
+            Menu::Disabled(st.testing.map(|e| format!("Testing {}…", e.label()))
+                .unwrap_or_else(|| "New encoders are tested before switching".into())),
+        ]),
+        Menu::Sub(if st.custom { format!("Game profile · {}", st.game) } else { "Game profile".into() },
+            if st.game.is_empty() {
+                vec![Menu::Disabled("Capture a game to customize its settings".into())]
+            } else {
+                vec![Menu::Item(format!("profile {}", if st.custom { "off" } else { "on" }),
+                    format!("Use separate settings for {}", st.game), st.custom),
+                    Menu::Disabled("Applies to resolution, frame rate and clip length".into()),
+                    Menu::Disabled("Turning off restores global settings".into())]
+            }),
         Menu::Sub("Resolution".into(), vec![Menu::List(res)]),
         Menu::Sub("Frame rate".into(), vec![Menu::List(fps)]),
         Menu::Sub(
@@ -950,7 +994,7 @@ fn main_menu(st: &UiState) -> Vec<Menu> {
             st.auto_game,
         ),
         Menu::Sub(
-            "Shortcuts".into(),
+            "Change Shortcuts".into(),
             vec![
                 Menu::Item("ui:bind save".into(), format!("Save clip...\t{}", key_label(&st.hotkey_save)), false),
                 Menu::Item("ui:bind window".into(), format!("Show / hide this window...\t{}", key_label(&st.hotkey_window)), false),
@@ -1156,6 +1200,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 ui.tick_play();
                 LRESULT(0)
             }
+            trimpanel::WM_WAVE => {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                LRESULT(0)
+            }
             WM_TRIM_FRAME => {
                 ui.frame_arrived();
                 LRESULT(0)
@@ -1293,7 +1341,6 @@ impl Ui {
                 edit_brush: Cell::new(HBRUSH::default()),
                 edit_proc: Cell::new(0),
                 flash_until: Cell::new(0),
-                last_seen: RefCell::new(String::new()),
                 small_c,
                 small_r,
                 player: RefCell::new(None),
@@ -1333,15 +1380,12 @@ impl Ui {
         }
     }
 
+    pub fn flash_saved(&self) {
+        self.inner.flash_until.set(crate::util::now_ms() + 1200);
+    }
+
     pub fn update(&self, s: UiState) {
         let i = &self.inner;
-        // saved a new clip: flash the button green for a moment
-        if s.last_ok && !s.last.is_empty() && *i.last_seen.borrow() != s.last {
-            if !i.last_seen.borrow().is_empty() {
-                i.flash_until.set(crate::util::now_ms() + 1200);
-            }
-            *i.last_seen.borrow_mut() = s.last.clone();
-        }
         {
             let mut h = i.history.borrow_mut();
             let lv = |live: bool, db: f32| if live { db } else { -100.0 };
@@ -1368,7 +1412,7 @@ impl Ui {
         self.inner.trim_load(f);
     }
 
-    /// Wait for a new "save" / "window" shortcut (the menu's Shortcuts items).
+    /// Wait for a new "save" / "window" shortcut (the Change Shortcuts submenu).
     pub fn bind(&self, which: &str) {
         self.inner.bind_start(if which == "window" { "window" } else { "save" });
     }
@@ -1408,6 +1452,8 @@ impl Ui {
 
 impl Drop for Ui {
     fn drop(&mut self) {
+        self.inner.frames.stop();
+        self.inner.trim.borrow().wave_job.cancel();
         unsafe {
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(self.hwnd);

@@ -15,7 +15,9 @@ mod audio;
 mod buffer;
 mod config;
 mod detect;
+mod encoder;
 mod hotkey;
+mod media;
 mod save;
 mod trim;
 mod ui;
@@ -29,7 +31,7 @@ use config::Config;
 use detect::Target;
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use ui::Ui;
 use util::{log, wide};
@@ -131,7 +133,7 @@ struct App {
     last_game: Option<String>,
     /// test hook: capture this window instead of detecting a game
     force_title: Option<String>,
-    saving: Arc<AtomicBool>,
+    saving: save::Queue,
     ticks: u32,
     retry_at: u32,
     icon_on: HICON,
@@ -144,6 +146,10 @@ struct App {
     /// chosen frame rate / output lines, and what the current capture uses
     fps: u32,
     cur_fps: u32,
+    encoder: encoder::Encoder,
+    testing: Option<encoder::Encoder>,
+    previous_encoder: Option<encoder::Encoder>,
+    profiles: std::collections::BTreeMap<String, config::Profile>,
     res_height: u32,
     /// source width, height, refresh (0 = nothing captured)
     src: (u32, u32, u32),
@@ -307,6 +313,29 @@ fn level_text(ring: &Mutex<AudioRing>, running: bool) -> (f32, String) {
 }
 
 impl App {
+    fn game_key(&self) -> Option<&str> {
+        self.target.as_ref().map(|t| t.exe.as_str()).filter(|s| !s.is_empty() && !s.contains('='))
+    }
+
+    fn profile(&self) -> config::Profile {
+        self.game_key().and_then(|k| self.profiles.get(k)).copied()
+            .unwrap_or(config::Profile { height: self.res_height, fps: self.fps, seconds: self.seconds })
+    }
+
+    fn restart_video(&mut self) {
+        if let Some(t) = self.target.clone() {
+            let (cw, ch) = game_client(t.hwnd);
+            self.set_source(cw, ch, detect::monitor_of(t.hwnd).map(|m| m.refresh).unwrap_or(0));
+            let (w, h) = fit_size(cw, ch, self.profile().height);
+            let name = if t.title.is_empty() { t.exe.clone() } else { t.title.clone() };
+            self.start_capture(Source::Window(t.hwnd.0 as u64), w, h, Some(t.pid), name);
+            if self.pipe.is_none() { self.target = None; }
+        } else if matches!(self.mode, Mode::Monitor(_)) {
+            self.start_monitor();
+        }
+        self.push_ui();
+    }
+
     fn stop_capture(&mut self) {
         if let Some(p) = self.pipe.take() {
             p.stop();
@@ -332,10 +361,13 @@ impl App {
 
     fn start_capture(&mut self, src: Source, w: u32, h: u32, game_pid: Option<u32>, name: String) {
         self.stop_capture();
-        *self.video.lock().unwrap() = VideoRing::new(self.cur_fps, self.seconds);
-        *self.audio.lock().unwrap() = AudioRing::new(self.seconds);
-        *self.mic.lock().unwrap() = AudioRing::new(self.seconds);
-        match VideoPipeline::start(&self.cfg, src, w, h, self.cur_fps, self.video.clone()) {
+        let seconds = self.profile().seconds;
+        let mut ring = VideoRing::new(self.cur_fps, seconds, self.cfg.video_mib);
+        ring.encoder = self.encoder;
+        *self.video.lock().unwrap() = ring;
+        *self.audio.lock().unwrap() = AudioRing::new(seconds);
+        *self.mic.lock().unwrap() = AudioRing::new(seconds);
+        match VideoPipeline::start(&self.cfg, self.encoder, src, w, h, self.cur_fps, self.video.clone()) {
             Ok(p) => self.pipe = Some(p),
             Err(e) => {
                 log(format!("could not start ffmpeg ({}): {e}", self.cfg.ffmpeg.display()));
@@ -403,7 +435,8 @@ impl App {
     /// frame rate: the chosen one, but never above the display refresh rate.
     fn set_source(&mut self, w: u32, h: u32, refresh: u32) {
         self.src = (w, h, refresh);
-        self.cur_fps = if refresh >= 10 { self.fps.min(refresh) } else { self.fps };
+        let fps = self.profile().fps;
+        self.cur_fps = if refresh >= 10 { fps.min(refresh) } else { fps };
     }
 
     /// When nothing is captured, the menus offer what the biggest display allows.
@@ -440,6 +473,18 @@ impl App {
         if self.update_check && (self.ticks == 15 || self.ticks % 21600 == 0) {
             update::check(self.hwnd.0 as isize, false);
         }
+        // A synthetic check cannot exercise the graphics capture adapter.
+        // Keep the last working encoder until real video arrives.
+        if let Some(previous) = self.previous_encoder && self.pipe.is_some() {
+            if self.video.lock().unwrap().seconds_buffered() >= 1.0 {
+                self.previous_encoder = None;
+            } else if self.pipe.as_ref().is_some_and(|p| !p.alive.load(Ordering::SeqCst)) {
+                self.previous_encoder = None;
+                self.encoder = previous;
+                config::set_value("encoder", previous.key());
+                self.notify("Capture did not start", &format!("Restored {}.", previous.label()));
+            }
+        }
         // ffmpeg died (window closed mid-capture, driver hiccup, ...)
         if self.pipe.as_ref().is_some_and(|p| !p.alive.load(Ordering::SeqCst)) {
             log("capture ended");
@@ -465,14 +510,10 @@ impl App {
                     && self.target.as_ref().map(|c| c.hwnd) != Some(t.hwnd)
                     && self.ticks >= self.retry_at
                 {
-                    let name = if t.title.is_empty() { t.exe.clone() } else { t.title.clone() };
-                    log(format!("game: {} (pid {}) \"{}\"", t.exe, t.pid, t.title));
-                    let (cw, ch) = game_client(t.hwnd);
-                    self.set_source(cw, ch, detect::monitor_of(t.hwnd).map(|m| m.refresh).unwrap_or(0));
-                    let (w, h) = fit_size(cw, ch, self.res_height);
-                    self.start_capture(Source::Window(t.hwnd.0 as u64), w, h, Some(t.pid), name);
+                    log(format!("game: {} (pid {})", t.exe, t.pid));
                     self.last_game = Some(file_name_for(&t));
                     self.target = Some(t);
+                    self.restart_video();
                 }
                 // auto-switched here: go back once the game has been gone a while
                 // (the grace period leaves time to save the last moments)
@@ -544,9 +585,9 @@ impl App {
             self.devices = audio::list_devices();
             self.mics = audio::list_mics();
         }
-        let (buffer, mb) = {
+        let (buffer, mb, delivery, limited) = {
             let v = self.video.lock().unwrap();
-            (v.seconds_buffered(), v.megabytes())
+            (v.seconds_buffered(), v.megabytes(), v.delivery(util::now_100ns()), v.memory_limited)
         };
         let (level, snd_text) = level_text(&self.audio, self.acap.is_some());
         let (mic_level, mic_text) = level_text(&self.mic, self.mcap.is_some());
@@ -575,8 +616,17 @@ impl App {
             mode: self.mode.key().into(),
             what: self.what(),
             buffer,
-            seconds: self.seconds,
+            seconds: self.profile().seconds,
+            encoder: self.encoder,
+            testing: self.testing,
+            game: self.game_key().unwrap_or_default().to_owned(),
+            custom: self.game_key().is_some_and(|k| self.profiles.contains_key(k)),
             mb,
+            delivery,
+            limited,
+            budget: self.cfg.video_mib,
+            pending: self.saving.pending(),
+            save_notice: self.prefs.get("save_notice").is_some_and(|v| v == "on"),
             audio: self.audio_mode.clone(),
             device: full(&self.devices, &self.audio_device),
             devices: names(&self.devices),
@@ -599,8 +649,8 @@ impl App {
             auto_game: self.auto_game,
             startup_mode: self.startup_mode.clone(),
             compact: self.prefs.get("view").is_some_and(|v| v == "compact"),
-            height: self.res_height,
-            fps: self.fps,
+            height: self.profile().height,
+            fps: self.profile().fps,
             cur_fps: self.cur_fps,
             src: self.source_or_largest(),
             trim_mb: self.prefs.get("trim_mb").and_then(|v| v.parse().ok()).unwrap_or(20.0),
@@ -784,11 +834,16 @@ impl App {
             save::play(&self.cfg.error_sound);
             return;
         }
+        let (encoder, seconds, fps) = {
+            let ring = self.video.lock().unwrap();
+            (ring.encoder, ring.seconds, ring.fps)
+        };
         let job = save::SaveJob {
+            encoder,
             ffmpeg: self.cfg.ffmpeg.clone(),
             out_dir: self.out_dir.clone(),
-            seconds: self.seconds,
-            fps: self.cur_fps,
+            seconds,
+            fps,
             audio_kbps: self.cfg.audio_kbps,
             av_offset_ms: self.cfg.av_offset_ms,
             save_sound: self.cfg.save_sound.clone(),
@@ -803,7 +858,7 @@ impl App {
                 _ => "Clip".into(),
             },
         };
-        save::save_clip(job, self.video.clone(), self.audio.clone(), self.mic.clone(), self.saving.clone());
+        self.saving.submit(job, &self.video, &self.audio, &self.mic);
     }
 
     /// Shows the tray menu and returns the chosen command id (0 = none).
@@ -1037,7 +1092,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_SAVED => {
-            with_app(|a| a.push_ui());
+            with_app(|a| {
+                let notice = save::LAST.lock().unwrap().clone();
+                if notice.as_ref().is_some_and(|(_, ok, _)| *ok)
+                    && let Some(ui) = &a.ui && ui.visible()
+                {
+                    ui.flash_saved();
+                }
+                a.push_ui();
+                if let Some((text, ok, _)) = notice
+                    && (!ok || a.prefs.get("save_notice").is_some_and(|v| v == "on"))
+                {
+                    a.notify(if ok { "Clip saved" } else { "Clipper" }, &text);
+                }
+            });
             LRESULT(0)
         }
         update::WM_UPDATE => {
@@ -1155,32 +1223,72 @@ fn handle_command(hwnd: HWND, cmd: &str) {
                 });
             }
         }
-        "height" | "fps" => {
+        "profile" => {
+            with_app(|a| {
+                let Some(key) = a.game_key().map(str::to_owned) else { return };
+                if on {
+                    let profile = a.profile();
+                    profile.persist(&key);
+                    a.profiles.insert(key, profile);
+                    a.push_ui();
+                } else if arg == "off" {
+                    config::set_value(&format!("profile.{key}"), "off");
+                    let previous = a.profile();
+                    a.profiles.remove(&key);
+                    if previous != a.profile() { a.restart_video(); } else { a.push_ui(); }
+                }
+            });
+        }
+        "encoder" => {
+            let Some(enc) = encoder::Encoder::parse(arg) else { return };
+            with_app(|a| {
+                if a.testing.is_some() || a.encoder == enc { return; }
+                a.testing = Some(enc);
+                let (exe, qp, owner) = (a.cfg.ffmpeg.clone(), a.cfg.qp, hwnd.0 as isize);
+                a.push_ui();
+                std::thread::spawn(move || {
+                    let result = match enc.check(&exe, qp) {
+                        Ok(()) => "ok",
+                        Err(e) => { log(format!("{} test failed: {e}", enc.key())); "failed" }
+                    };
+                    ui::send(HWND(owner as *mut _), format!("encoder_result {result}"));
+                });
+            });
+        }
+        "encoder_result" => {
+            with_app(|a| {
+                let Some(enc) = a.testing.take() else { return };
+                if arg == "ok" {
+                    a.previous_encoder.get_or_insert(a.encoder);
+                    a.encoder = enc;
+                    config::set_value("encoder", enc.key());
+                    a.restart_video();
+                } else {
+                    a.notify("Encoder unavailable", &format!("{} failed its test. Keeping {}.", enc.label(), a.encoder.label()));
+                    a.push_ui();
+                }
+            });
+        }
+        "height" | "fps" | "seconds" => {
             if let Ok(v) = arg.parse::<u32>() {
                 with_app(|a| {
-                    if verb == "height" {
-                        a.res_height = v.clamp(240, 4320);
-                        config::set_value("height", &a.res_height.to_string());
+                    let mut p = a.profile();
+                    let value = match verb {
+                        "height" => { p.height = v.clamp(240, 4320); p.height }
+                        "fps" => { p.fps = v.clamp(10, 360); p.fps }
+                        _ => { p.seconds = v.clamp(5, config::MAX_SECONDS); p.seconds }
+                    };
+                    if p == a.profile() { return; }
+                    if let Some(key) = a.game_key().filter(|k| a.profiles.contains_key(*k)).map(str::to_owned) {
+                        p.persist(&key);
+                        a.profiles.insert(key, p);
                     } else {
-                        a.fps = v.clamp(10, 360);
-                        config::set_value("fps", &a.fps.to_string());
+                        a.res_height = p.height;
+                        a.fps = p.fps;
+                        a.seconds = p.seconds;
+                        config::set_value(verb, &value.to_string());
                     }
-                    // the encoder and buffers are sized by these, so capture restarts
-                    let m = a.mode;
-                    a.set_mode(m);
-                    a.push_ui();
-                });
-            }
-        }
-        "seconds" => {
-            if let Ok(s) = arg.parse::<u32>() {
-                with_app(|a| {
-                    a.seconds = s.clamp(5, config::MAX_SECONDS);
-                    config::set_value("seconds", &a.seconds.to_string());
-                    // the buffers are sized by length, so capture restarts
-                    let m = a.mode;
-                    a.set_mode(m);
-                    a.push_ui();
+                    a.restart_video();
                 });
             }
         }
@@ -1424,9 +1532,13 @@ fn main() {
             cfg: cfg.clone(),
             hwnd,
             mode: Mode::Off,
-            video: Arc::new(Mutex::new(VideoRing::new(cfg.fps, cfg.seconds))),
+            video: Arc::new(Mutex::new(VideoRing::new(cfg.fps, cfg.seconds, cfg.video_mib))),
             fps: cfg.fps,
             cur_fps: cfg.fps,
+            encoder: cfg.encoder,
+            testing: None,
+            previous_encoder: None,
+            profiles: cfg.profiles.clone(),
             res_height: cfg.height,
             src: (0, 0, 0),
             audio: Arc::new(Mutex::new(AudioRing::new(cfg.seconds))),
@@ -1438,7 +1550,7 @@ fn main() {
             source_name: String::new(),
             last_game: None,
             force_title: None,
-            saving: Arc::new(AtomicBool::new(false)),
+            saving: save::Queue::new(),
             ticks: 0,
             retry_at: 0,
             icon_on: make_icon(RED, false),

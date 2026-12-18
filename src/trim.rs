@@ -7,18 +7,21 @@
 //! still looks clean for game footage; 30 fps is only used when even small
 //! resolutions would turn blocky at the full rate.
 //!
-//! Codecs: AV1 (SVT-AV1, default) or H.264 (x264 two-pass, plays everywhere).
+//! AV1 and H.264 use SVT-AV1 and two-pass x264 on CPU, or NVENC on NVIDIA GPUs.
 //! Measured 2026-10-30 on the user's own game footage at 2.5 Mbps: AV1 VMAF
 //! 72.2 vs x264 54.5, and AV1 at 1.5 Mbps (61.2) still beat x264 at 2.5, at
 //! the same encode speed (preset 8). So AV1 needs ~0.6x the bits per pixel.
 //! The result is checked against the size limit and redone smaller if over.
 
-use std::io::{BufRead, BufReader, Read};
-use std::os::windows::process::CommandExt;
+mod export;
+pub use export::{export, copy_selection};
+pub mod preview;
+pub mod waveform;
+use crate::media::ffmpeg_command_at as cmd;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Below this bits/pixel/frame x264 game footage starts to look blocky.
 const BPP_OK: f64 = 0.065;
@@ -31,22 +34,33 @@ const SAFETY: f64 = 0.96;
 pub enum Codec {
     Av1,
     H264,
+    GpuH264,
+    GpuAv1,
 }
 
 impl Codec {
     pub fn parse(s: &str) -> Codec {
-        if s.eq_ignore_ascii_case("h264") { Codec::H264 } else { Codec::Av1 }
+        match s.to_ascii_lowercase().as_str() {
+            "h264" => Codec::H264,
+            "h264_nvenc" => Codec::GpuH264,
+            "av1_nvenc" => Codec::GpuAv1,
+            _ => Codec::Av1,
+        }
     }
     pub fn key(self) -> &'static str {
         match self {
             Codec::Av1 => "av1",
             Codec::H264 => "h264",
+            Codec::GpuH264 => "h264_nvenc",
+            Codec::GpuAv1 => "av1_nvenc",
         }
     }
     pub fn label(self) -> &'static str {
         match self {
             Codec::Av1 => "AV1",
             Codec::H264 => "H.264",
+            Codec::GpuH264 => "NV 264",
+            Codec::GpuAv1 => "NV AV1",
         }
     }
     /// bits AV1 needs for the same look, relative to H.264 (measured above)
@@ -54,6 +68,9 @@ impl Codec {
         match self {
             Codec::Av1 => 0.6,
             Codec::H264 => 1.0,
+            // Conservative estimates for single-pass hardware encoding.
+            Codec::GpuH264 => 1.15,
+            Codec::GpuAv1 => 0.8,
         }
     }
 }
@@ -193,23 +210,20 @@ pub fn suggest(p: &Probe, dur: f64, target_mb: f64, codec: Codec) -> Plan {
     plan_at(p, dur, target_mb, *heights(p).last().unwrap(), last_fps, codec)
 }
 
-fn cmd(exe: &Path) -> Command {
-    let mut c = Command::new(exe);
-    c.creation_flags(CREATE_NO_WINDOW);
-    c
-}
-
 pub fn ffprobe_for(ffmpeg: &Path) -> PathBuf {
     let p = ffmpeg.with_file_name("ffprobe.exe");
     if p.exists() { p } else { PathBuf::from("ffprobe.exe") }
 }
 
 pub fn probe(ffmpeg: &Path, file: &Path) -> Result<Probe, String> {
-    let out = cmd(&ffprobe_for(ffmpeg))
+    let child = cmd(&ffprobe_for(ffmpeg))
         .args(["-v", "error", "-show_entries", "stream=codec_type,width,height,avg_frame_rate,r_frame_rate:format=duration", "-of", "default=nw=1"])
         .arg(file)
-        .output()
-        .map_err(|e| format!("ffprobe: {e}"))?;
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().map_err(|e| format!("ffprobe: {e}"))?;
+    crate::media::adopt(&child);
+    let out = child.wait_with_output().map_err(|e| format!("ffprobe: {e}"))?;
+    if !out.status.success() { return Err(String::from_utf8_lossy(&out.stderr).trim().to_string()); }
     let text = String::from_utf8_lossy(&out.stdout);
     let (mut dur, mut w, mut h, mut fps, mut audio, mut in_video) = (0.0, 0, 0, 0.0, false, false);
     let rate = |v: &str| -> f64 {
@@ -250,6 +264,7 @@ pub fn frame(ffmpeg: &Path, file: &Path, t: f64, max_w: u32, max_h: u32) -> Resu
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| e.to_string())?;
+    crate::media::adopt(&child);
     let mut buf = Vec::new();
     child.stdout.take().unwrap().read_to_end(&mut buf).map_err(|e| e.to_string())?;
     let _ = child.wait();
@@ -289,98 +304,6 @@ fn bmp_to_bgra(b: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         }
     }
     Some((w, h, out))
-}
-
-/// Two-pass x264 export of [start, end) to `dst` (always .mp4). `progress`
-/// gets 0..1. If the result overshoots the target it is redone smaller.
-pub fn export(
-    ffmpeg: &Path,
-    src: &Path,
-    start: f64,
-    end: f64,
-    plan: &Plan,
-    src_fps: f64,
-    target_mb: f64,
-    dst: &Path,
-    progress: &dyn Fn(f32),
-) -> Result<u64, String> {
-    let dur = (end - start).max(0.1);
-    let limit = (target_mb * 1_000_000.0) as u64;
-    let mut vkbps = plan.vkbps as f64;
-    let log = crate::util::temp_dir().join(format!("clipper_trim_{}", std::process::id()));
-    let passes = if plan.codec == Codec::H264 { 2 } else { 1 };
-    for attempt in 0..3 {
-        for pass in 1..=passes {
-            let mut vf = format!("scale={}:{}:flags=lanczos", plan.w, plan.h);
-            if plan.fps < src_fps - 0.5 {
-                vf.push_str(&format!(",fps={}", plan.fps));
-            }
-            vf.push_str(",format=yuv420p");
-            let v = format!("{}k", vkbps as u32);
-            let maxr = format!("{}k", (vkbps * 1.6) as u32);
-            let buf = format!("{}k", (vkbps * 2.0) as u32);
-            let mut c = cmd(ffmpeg);
-            c.args(["-hide_banner", "-v", "error", "-nostdin", "-y", "-progress", "pipe:1", "-nostats"])
-                .args(["-ss", &format!("{start:.3}"), "-t", &format!("{dur:.3}"), "-i"])
-                .arg(src)
-                .args(["-vf", &vf]);
-            if plan.codec == Codec::H264 {
-                c.args(["-c:v", "libx264", "-preset", "medium", "-profile:v", "high"])
-                    .args(["-b:v", &v, "-maxrate", &maxr, "-bufsize", &buf])
-                    .args(["-pass", &pass.to_string(), "-passlogfile"])
-                    .arg(&log);
-            } else {
-                // SVT-AV1 VBR; preset 8 = as fast as x264 two-pass here
-                let gop = (plan.fps * 5.0).round().to_string();
-                c.args(["-c:v", "libsvtav1", "-preset", "8", "-b:v", &v, "-g", &gop]);
-            }
-            if pass < passes {
-                c.args(["-an", "-f", "null", "NUL"]);
-            } else {
-                if plan.akbps > 0 {
-                    c.args(["-c:a", "aac", "-b:a", &format!("{}k", plan.akbps), "-ac", "2"]);
-                } else {
-                    c.arg("-an");
-                }
-                c.args(["-movflags", "+faststart", "-f", "mp4"]).arg(dst);
-            }
-            let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("ffmpeg: {e}"))?;
-            let out = child.stdout.take().unwrap();
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
-                if let Some(us) = line.strip_prefix("out_time_us=")
-                    && let Ok(us) = us.trim().parse::<f64>()
-                {
-                    let f = (us / 1e6 / dur).clamp(0.0, 1.0);
-                    progress((((pass - 1) as f64 + f) / passes as f64) as f32);
-                }
-            }
-            let mut err = String::new();
-            if let Some(mut e) = child.stderr.take() {
-                let _ = e.read_to_string(&mut err);
-            }
-            let st = child.wait().map_err(|e| e.to_string())?;
-            if !st.success() {
-                cleanup(&log);
-                return Err(format!("ffmpeg failed: {}", err.lines().last().unwrap_or("").trim()));
-            }
-        }
-        let size = std::fs::metadata(dst).map(|m| m.len()).unwrap_or(0);
-        if size <= limit || attempt == 2 {
-            cleanup(&log);
-            progress(1.0);
-            return Ok(size);
-        }
-        // overshot: shrink the video bitrate by the overshoot and redo
-        vkbps *= limit as f64 / size as f64 * 0.97;
-        crate::util::log(format!("trim: {size} bytes > {limit}, retrying at {} kbps", vkbps as u32));
-    }
-    unreachable!()
-}
-
-fn cleanup(log: &Path) {
-    for ext in ["-0.log", "-0.log.mbtree", "-0.log.temp", "-0.log.mbtree.temp"] {
-        let _ = std::fs::remove_file(format!("{}{}", log.display(), ext));
-    }
 }
 
 #[cfg(test)]
@@ -438,21 +361,80 @@ mod tests {
     #[ignore]
     fn real_export() {
         let src = PathBuf::from(std::env::var("CLIPPER_TRIM_SAMPLE").expect("set CLIPPER_TRIM_SAMPLE"));
-        let ffmpeg = PathBuf::from(std::env::var("USERPROFILE").unwrap()).join(r"scoop\apps\ffmpeg\current\bin\ffmpeg.exe");
+        let ffmpeg = PathBuf::from("ffmpeg.exe");
         let p = probe(&ffmpeg, &src).unwrap();
         println!("probe: {p:?}");
         let (start, end) = (30.0, 60.0);
         for codec in [Codec::Av1, Codec::H264] {
             let plan = suggest(&p, end - start, 20.0, codec);
             println!("plan: {}", plan.describe());
-            let dst = std::env::temp_dir().join(format!("clipper_trim_test_{}.mp4", codec.key()));
+            let target = crate::util::Scratch::new(&std::env::temp_dir(), "test.mp4").unwrap();
+            let dst = target.0.clone();
             let t = std::time::Instant::now();
-            let size = export(&ffmpeg, &src, start, end, &plan, p.fps, 20.0, &dst, &|_| {}).unwrap();
+            let size = export(&ffmpeg, &src, start, end, &plan, p.fps, 20.0, &dst, &crate::media::Operation::default(), &|_| {}).unwrap();
             println!("  -> {:.2} MB in {:.1} s: {}", size as f64 / 1e6, t.elapsed().as_secs_f64(), dst.display());
             assert!(size <= 20_000_000);
+            assert!(probe(&ffmpeg, &dst).unwrap().audio == p.audio);
+            let original = std::fs::read(&dst).unwrap();
+            let err = export(&ffmpeg, &src, start, start + 1.0, &plan, p.fps, 0.0001, &dst, &crate::media::Operation::default(), &|_| {}).unwrap_err();
+            assert!(err.contains("over the size limit"), "{err}");
+            assert_eq!(std::fs::read(&dst).unwrap(), original);
         }
         let (w, h, px) = frame(&ffmpeg, &src, 40.0, 432, 200).unwrap();
         println!("frame {w}x{h}, {} bytes", px.len());
+    }
+
+    #[test]
+    fn codec_preferences_round_trip() {
+        for c in [Codec::Av1, Codec::H264, Codec::GpuAv1, Codec::GpuH264] {
+            assert_eq!(Codec::parse(c.key()), c);
+        }
+        assert_eq!(Codec::parse("unknown"), Codec::Av1);
+    }
+
+    #[test]
+    #[ignore = "requires CLIPPER_TRIM_SAMPLE, FFmpeg and AV1-capable NVENC"]
+    fn real_nvenc_and_copy() {
+        let src = PathBuf::from(std::env::var("CLIPPER_TRIM_SAMPLE").unwrap());
+        let exe = Path::new("ffmpeg.exe");
+        let p = probe(exe, &src).unwrap();
+        let target = crate::util::Scratch::new(&std::env::temp_dir(), "test.mp4").unwrap();
+        for codec in [Codec::GpuH264, Codec::GpuAv1] {
+            let plan = suggest(&p, 10.0, 2.0, codec);
+            let size = export(exe, &src, 1.0, 11.0, &plan, p.fps, 2.0, &target.0, &crate::media::Operation::default(), &|_| {}).unwrap();
+            let result = probe(exe, &target.0).unwrap();
+            println!("{codec:?}: {size} bytes, {result:?}");
+            assert!(size <= 2_000_000 && (result.dur - 10.0).abs() < 0.15);
+            assert_eq!(result.audio, p.audio);
+        }
+        assert!(copy_selection(exe, &src, 0.0, 1.0, &src, &crate::media::Operation::default(), &|_| {}).is_err());
+        copy_selection(exe, &src, 2.5, 5.0, &target.0, &crate::media::Operation::default(), &|_| {}).unwrap();
+        let result = probe(exe, &target.0).unwrap();
+        println!("Instant: {result:?}");
+        assert!(result.dur >= 2.45 && result.dur <= 5.15);
+        assert_eq!((result.w, result.h, result.audio), (p.w, p.h, p.audio));
+    }
+
+    #[test]
+    #[ignore = "requires CLIPPER_TRIM_SAMPLE with audio and FFmpeg"]
+    fn waveform_and_cancel_live_export() {
+        use crate::media::{Operation, CANCELLED};
+        let src = PathBuf::from(std::env::var("CLIPPER_TRIM_SAMPLE").unwrap());
+        let exe = Path::new("ffmpeg.exe");
+        let p = probe(exe, &src).unwrap();
+        let levels = waveform::read(exe, &src, p.dur, &Operation::default()).unwrap();
+        assert!(levels.iter().all(|x| *x > 0.0 && *x <= 1.0));
+        let target = crate::util::Scratch::new(&std::env::temp_dir(), "test.mp4").unwrap();
+        std::fs::write(&target.0, b"existing file").unwrap();
+        let plan = suggest(&p, 30.0, 10.0, Codec::H264);
+        let op = Operation::default();
+        let result = export(exe, &src, 0.0, 30.0, &plan, p.fps, 10.0, &target.0, &op, &|_| {
+            op.cancel();
+        });
+        assert_eq!(result.unwrap_err(), CANCELLED);
+        assert_eq!(std::fs::read(&target.0).unwrap(), b"existing file");
+        assert_eq!(copy_selection(exe, &src, 0.0, 2.0, &target.0, &op, &|_| {}).unwrap_err(), CANCELLED);
+        assert_eq!(std::fs::read(&target.0).unwrap(), b"existing file");
     }
 
     #[test]

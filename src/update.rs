@@ -196,6 +196,9 @@ fn find_exe(dir: &Path) -> Option<PathBuf> {
 }
 
 fn install_blocking(r: &Release) -> Result<(), String> {
+    if r.sha256.len() != 64 || !r.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Release has no valid SHA-256 digest. Update skipped.".into());
+    }
     let tmp = temp_dir();
     let zip = tmp.join("update.zip");
     let dir = tmp.join("update");
@@ -225,7 +228,7 @@ fn install_blocking(r: &Release) -> Result<(), String> {
     if !err.is_empty() {
         return Err(err);
     }
-    if !r.sha256.is_empty() {
+    {
         let got = sha256(&zip).ok_or("couldn't hash the download")?;
         if got != r.sha256 {
             return Err(format!("download is damaged (SHA-256 {got}, expected {})", r.sha256));
@@ -313,6 +316,14 @@ pub fn cleanup() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reject_unverified_release_before_download() {
+        for digest in [String::new(), "0".repeat(63), "g".repeat(64)] {
+            let release = Release { sha256: digest, ..Release::default() };
+            assert!(install_blocking(&release).unwrap_err().contains("SHA-256"));
+        }
+    }
 
     #[test]
     fn versions() {
