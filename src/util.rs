@@ -57,12 +57,13 @@ pub fn log(msg: impl AsRef<str>) {
     }
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
         let t = unsafe { GetLocalTime() };
-        let _ = writeln!(
-            f,
-            "{:02}:{:02}:{:02}.{:03} {}",
-            t.wHour, t.wMinute, t.wSecond, t.wMilliseconds,
+        // one write per line, or lines from two threads get mixed up
+        let line = format!(
+            "{}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} {}\n",
+            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds,
             msg.as_ref()
         );
+        let _ = f.write_all(line.as_bytes());
     }
 }
 

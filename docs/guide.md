@@ -20,6 +20,8 @@ While Game mode is capturing a game, open **Game profile** and turn on separate 
 
 The replay keeps up to the selected duration. Set `video_mib = 1024` in `clipper.ini` next to the executable and restart to change the video budget (64 to 16384 MiB, default 1024). High-motion scenes can shorten the replay when it reaches this limit. Audio, frames still referenced by pending saves and FFmpeg use additional memory.
 
+If the capture changed within the clip length (a game opened or closed), one press saves two files: the part before the change and the part after it.
+
 Press the save hotkey again during a save to queue a second replay at that moment. A third request while both slots are busy gives an error. Normal exit waits for accepted replays. Video streams directly to FFmpeg. Audio uses temporary PCM storage.
 
 Trim exports replace the selected destination only after encoding succeeds and the result fits the requested size. If the limit is too small, shorten the selection or raise the target.

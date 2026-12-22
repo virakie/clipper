@@ -85,6 +85,13 @@ brave.exe, opera.exe, mpv.exe, vlc.exe, mpc-hc64.exe, potplayermini64.exe, obs64
 cinema 4d.exe, houdinifx.exe, blender.exe, applicationframehost.exe, steam.exe, steamwebhelper.exe, \
 discord.exe, code.exe, claude.exe, jellyfin.exe, kodi.exe, textinputhost.exe, lockapp.exe";
 
+/// Never games, whatever the ini says: an ini written by an older Clipper
+/// keeps its old list, so apps found later have to be skipped here.
+const NEVER_GAMES: &str = "python.exe, pythonw.exe, nvidia overlay.exe, nvidia share.exe, gameoverlayui.exe, \
+gamebar.exe, snippingtool.exe, screenclippinghost.exe, telegram.exe, whatsapp.exe, nuvio.exe, stremio.exe, \
+plex.exe, spotify.exe, zen.exe, vivaldi.exe, librewolf.exe, waterfox.exe, arc.exe, photos.exe, \
+powershell.exe, pwsh.exe, windowsterminal.exe, conhost.exe";
+
 /// Clips next to clipper.exe: the folder carries everything.
 fn default_out() -> PathBuf {
     exe_dir().join("Clips")
@@ -152,7 +159,7 @@ fn default_text() -> String {
          # Shortcuts (work in any app): e.g. Shift+F3, Ctrl+Alt+C, F9; off = none\n\
          hotkey_save = Shift+F3\n\
          hotkey_window = Ctrl+Alt+C\n\
-         # Fullscreen apps that are never 'games' (comma separated exe names)\n\
+         # More fullscreen apps that are never 'games' (comma separated exe names)\n\
          exclude = {ex}\n",
         out = "Clips",
         snd = DEFAULT_SAVE_SOUND,
@@ -160,6 +167,18 @@ fn default_text() -> String {
         dev = DEFAULT_DEVICE,
         ex = DEFAULT_EXCLUDE,
     )
+}
+
+fn exclude_list(ini: &str) -> Vec<String> {
+    ini.split(',').chain(NEVER_GAMES.split(',')).map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect()
+}
+
+#[test]
+fn old_ini_still_skips_known_apps() {
+    let l = exclude_list("Explorer.exe, mygame launcher.exe");
+    for e in ["explorer.exe", "mygame launcher.exe", "telegram.exe", "nuvio.exe", "pythonw.exe", "conhost.exe"] {
+        assert!(l.iter().any(|x| x == e), "{e}");
+    }
 }
 
 impl Config {
@@ -259,11 +278,7 @@ impl Config {
         if let (Some(x), Some(y)) = (wx, wy) {
             c.window_pos = Some((x, y));
         }
-        c.exclude = exclude
-            .split(',')
-            .map(|s| s.trim().to_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
+        c.exclude = exclude_list(&exclude);
         c
     }
 }

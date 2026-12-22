@@ -128,9 +128,17 @@ struct App {
     /// game mode: the window being captured
     target: Option<Target>,
     source_name: String,
-    /// file-safe name of the game being (or last) captured; kept after the
-    /// game closes so its buffer still saves under its name
-    last_game: Option<String>,
+    /// what the current buffer saves as: the game's name or "Clip"; kept
+    /// after the game closes
+    buf_name: String,
+    /// the current buffer has mic sound in it
+    buf_mic: bool,
+    /// buffers replaced by a newer capture, still within the clip length
+    previous: Vec<Replaced>,
+    /// captures in a row that died before giving a second of video
+    fails: u32,
+    /// ffmpeg itself could not be started
+    no_ffmpeg: bool,
     /// test hook: capture this window instead of detecting a game
     force_title: Option<String>,
     saving: save::Queue,
@@ -183,6 +191,30 @@ struct App {
     update_check: bool,
     update_told: String,
 }
+
+/// A replay buffer that made way for another capture (game opened, closed,
+/// settings changed). A save right after the switch still includes it.
+struct Replaced {
+    video: Mutex<VideoRing>,
+    audio: Mutex<AudioRing>,
+    mic: Mutex<AudioRing>,
+    has_mic: bool,
+    name: String,
+    ended: i64,
+    seconds: u32,
+}
+
+impl Replaced {
+    /// How much of it still falls inside "the last N seconds".
+    fn left(&self, now: i64) -> u32 {
+        self.seconds.saturating_sub(((now - self.ended).max(0) / util::TICKS_PER_SEC) as u32)
+    }
+}
+
+/// shorter leftovers than this aren't worth a file of their own
+const MIN_LEFTOVER: u32 = 5;
+/// tell the user after this many failed starts in a row
+const FAILS_TO_TELL: u32 = 2;
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
@@ -361,6 +393,12 @@ impl App {
 
     fn start_capture(&mut self, src: Source, w: u32, h: u32, game_pid: Option<u32>, name: String) {
         self.stop_capture();
+        self.keep_buffer();
+        self.buf_name = match &self.target {
+            Some(t) if game_pid.is_some() => file_name_for(t),
+            _ => "Clip".into(),
+        };
+        self.buf_mic = false;
         let seconds = self.profile().seconds;
         let mut ring = VideoRing::new(self.cur_fps, seconds, self.cfg.video_mib);
         ring.encoder = self.encoder;
@@ -368,8 +406,13 @@ impl App {
         *self.audio.lock().unwrap() = AudioRing::new(seconds);
         *self.mic.lock().unwrap() = AudioRing::new(seconds);
         match VideoPipeline::start(&self.cfg, self.encoder, src, w, h, self.cur_fps, self.video.clone()) {
-            Ok(p) => self.pipe = Some(p),
+            Ok(p) => {
+                self.pipe = Some(p);
+                self.no_ffmpeg = false;
+            }
             Err(e) => {
+                self.no_ffmpeg = true;
+                self.capture_failed();
                 log(format!("could not start ffmpeg ({}): {e}", self.cfg.ffmpeg.display()));
                 return;
             }
@@ -384,13 +427,110 @@ impl App {
         self.source_name = name;
     }
 
+    /// Set the buffer aside before a new capture overwrites it.
+    fn keep_buffer(&mut self) {
+        let (seconds, fps) = (self.seconds, self.cur_fps);
+        let video = std::mem::replace(&mut *self.video.lock().unwrap(), VideoRing::new(fps, seconds, self.cfg.video_mib));
+        let audio = std::mem::replace(&mut *self.audio.lock().unwrap(), AudioRing::new(seconds));
+        let mic = std::mem::replace(&mut *self.mic.lock().unwrap(), AudioRing::new(seconds));
+        self.drop_old_buffers();
+        if let Some(ended) = video.last_arrival()
+            && video.seconds_buffered() >= MIN_LEFTOVER as f64
+        {
+            let seconds = video.seconds;
+            // two at most: each can be hundreds of MB
+            if self.previous.len() >= 2 {
+                self.previous.remove(0);
+            }
+            self.previous.push(Replaced {
+                video: Mutex::new(video),
+                audio: Mutex::new(audio),
+                mic: Mutex::new(mic),
+                has_mic: self.buf_mic,
+                name: self.buf_name.clone(),
+                ended,
+                seconds,
+            });
+        }
+    }
+
+    fn drop_old_buffers(&mut self) {
+        let now = util::now_100ns();
+        self.previous.retain(|p| p.left(now) >= MIN_LEFTOVER);
+    }
+
+    /// A capture died before giving any video: wait longer each time, and
+    /// say so once instead of failing silently forever.
+    fn capture_failed(&mut self) {
+        self.fails += 1;
+        self.retry_at = self.ticks + 3 * self.fails.min(10);
+        if self.fails != FAILS_TO_TELL {
+            return;
+        }
+        if self.no_ffmpeg {
+            self.notify("Clipper isn't recording", "ffmpeg.exe could not be started. It belongs next to clipper.exe.");
+        } else if self.testing.is_none() {
+            self.find_encoder();
+        }
+    }
+
+    /// Is the encoder the problem? Then look for one that works on this PC.
+    fn find_encoder(&mut self) {
+        let current = self.encoder;
+        self.testing = Some(current);
+        log(format!("capture keeps failing, testing {}", current.key()));
+        let (exe, qp, owner) = (self.cfg.ffmpeg.clone(), self.cfg.qp, self.hwnd.0 as isize);
+        std::thread::spawn(move || {
+            let works = |e: encoder::Encoder| match e.check(&exe, qp) {
+                Ok(()) => true,
+                Err(err) => {
+                    log(format!("{} test failed: {err}", e.key()));
+                    false
+                }
+            };
+            let found = if works(current) {
+                "same"
+            } else {
+                encoder::Encoder::ALL.into_iter().filter(|e| *e != current).find(|e| works(*e)).map_or("none", |e| e.key())
+            };
+            ui::send(HWND(owner as *mut _), format!("encoder_found {found}"));
+        });
+    }
+
+    fn encoder_found(&mut self, found: &str) {
+        self.testing = None;
+        let old = self.encoder;
+        match encoder::Encoder::parse(found) {
+            Some(enc) => {
+                log(format!("encoder {} doesn't work here, using {}", old.key(), enc.key()));
+                self.encoder = enc;
+                self.fails = 0;
+                self.retry_at = 0;
+                // no NVIDIA driver = never going to work: remember the switch.
+                // Otherwise it may be a passing hiccup, so only for this run.
+                if old.impossible() {
+                    config::set_value("encoder", enc.key());
+                }
+                self.notify("Clipper changed its encoder", &format!("{} doesn't work on this PC right now. Recording with {}.", old.label(), enc.label()));
+            }
+            // a game window that closed at once also lands here: stay quiet
+            None if found == "same" && self.mode == Mode::Game => {}
+            None => self.notify("Clipper isn't recording", "The capture keeps stopping. Details are in ffmpeg.log next to clipper.exe."),
+        }
+        self.push_ui();
+    }
+
     fn start_mic(&mut self) {
+        if !self.mic_on {
+            self.buf_mic = false;
+        }
         if let Some(m) = self.mcap.take() {
             m.stop();
         }
         if self.mic_on && self.capturing() {
             let id = find_device(&audio::list_mics(), &self.mic_device);
             self.mcap = Some(AudioCapture::start(AudioSource::Mic(id), self.mic.clone()));
+            self.buf_mic = true;
         }
     }
 
@@ -419,7 +559,6 @@ impl App {
         self.auto_idle = 0;
         self.stop_capture();
         self.target = None;
-        self.last_game = None;
         self.source_name.clear();
         if matches!(mode, Mode::Monitor(_)) {
             self.start_monitor();
@@ -485,12 +624,21 @@ impl App {
                 self.notify("Capture did not start", &format!("Restored {}.", previous.label()));
             }
         }
+        self.drop_old_buffers();
+        let working = self.pipe.is_some() && self.video.lock().unwrap().seconds_buffered() >= 1.0;
+        if working {
+            self.fails = 0;
+        }
         // ffmpeg died (window closed mid-capture, driver hiccup, ...)
         if self.pipe.as_ref().is_some_and(|p| !p.alive.load(Ordering::SeqCst)) {
             log("capture ended");
             self.stop_capture();
             self.target = None;
-            self.retry_at = self.ticks + 3;
+            if working {
+                self.retry_at = self.ticks + 3;
+            } else {
+                self.capture_failed();
+            }
         }
         match self.mode {
             Mode::Game => {
@@ -511,7 +659,6 @@ impl App {
                     && self.ticks >= self.retry_at
                 {
                     log(format!("game: {} (pid {})", t.exe, t.pid));
-                    self.last_game = Some(file_name_for(&t));
                     self.target = Some(t);
                     self.restart_video();
                 }
@@ -828,17 +975,37 @@ impl App {
         }
     }
 
-    fn save(&self) {
-        if self.video.lock().unwrap().seconds_buffered() < 1.0 {
+    /// Save the last N seconds. If the capture changed within that time (a
+    /// game opened or closed), the part before the change becomes its own file.
+    fn save(&mut self) {
+        self.drop_old_buffers();
+        let current = self.video.lock().unwrap().seconds_buffered() >= 1.0;
+        if !current && self.previous.is_empty() {
             log("save requested with an empty buffer");
             save::play(&self.cfg.error_sound);
             return;
         }
+        let job = self.save_job(&self.video, self.buf_mic, &self.buf_name);
+        if self.saving.full(&job) {
+            return;
+        }
+        let now = util::now_100ns();
+        for p in std::mem::take(&mut self.previous) {
+            let mut old = self.save_job(&p.video, p.has_mic, &p.name);
+            old.seconds = p.left(now);
+            self.saving.submit(old, &p.video, &p.audio, &p.mic);
+        }
+        if current {
+            self.saving.submit(job, &self.video, &self.audio, &self.mic);
+        }
+    }
+
+    fn save_job(&self, video: &Mutex<VideoRing>, has_mic: bool, name: &str) -> save::SaveJob {
         let (encoder, seconds, fps) = {
-            let ring = self.video.lock().unwrap();
+            let ring = video.lock().unwrap();
             (ring.encoder, ring.seconds, ring.fps)
         };
-        let job = save::SaveJob {
+        save::SaveJob {
             encoder,
             ffmpeg: self.cfg.ffmpeg.clone(),
             out_dir: self.out_dir.clone(),
@@ -850,15 +1017,11 @@ impl App {
             error_sound: self.cfg.error_sound.clone(),
             audio_gain: self.audio_volume as f32 / 100.0,
             audio_boost: self.cfg.audio_boost,
-            mic_gain: self.mcap.as_ref().map(|_| self.mic_volume as f32 / 100.0),
+            mic_gain: has_mic.then_some(self.mic_volume as f32 / 100.0),
             notify: self.hwnd.0 as isize,
             notify_msg: WM_SAVED,
-            name: match (&self.mode, &self.last_game) {
-                (Mode::Game, Some(g)) => g.clone(),
-                _ => "Clip".into(),
-            },
-        };
-        self.saving.submit(job, &self.video, &self.audio, &self.mic);
+            name: name.into(),
+        }
     }
 
     /// Shows the tray menu and returns the chosen command id (0 = none).
@@ -1126,6 +1289,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             LRESULT(1)
         }
+        // Windows is shutting down or signing out: finish saves, close the log
+        WM_ENDSESSION if wp.0 != 0 => {
+            // or the next tick would start a new capture
+            let _ = unsafe { KillTimer(Some(hwnd), TIMER_TICK) };
+            with_app(|a| {
+                a.hide_ui();
+                a.stop_capture();
+                a.saving = save::Queue::new(); // dropping the old one waits for its saves
+                a.remove_tray();
+            });
+            log("--- Clipper exit (Windows is shutting down)");
+            LRESULT(0)
+        }
         WM_DESTROY => {
             with_app(|a| {
                 a.hide_ui();
@@ -1268,6 +1444,9 @@ fn handle_command(hwnd: HWND, cmd: &str) {
                     a.push_ui();
                 }
             });
+        }
+        "encoder_found" => {
+            with_app(|a| a.encoder_found(arg));
         }
         "height" | "fps" | "seconds" => {
             if let Ok(v) = arg.parse::<u32>() {
@@ -1548,7 +1727,11 @@ fn main() {
             mcap: None,
             target: None,
             source_name: String::new(),
-            last_game: None,
+            buf_name: "Clip".into(),
+            buf_mic: false,
+            previous: Vec::new(),
+            fails: 0,
+            no_ffmpeg: false,
             force_title: None,
             saving: save::Queue::new(),
             ticks: 0,

@@ -40,6 +40,12 @@ impl Encoder {
         }
     }
 
+    /// NVIDIA chosen on a PC without an NVIDIA driver: it can never work here.
+    pub fn impossible(self) -> bool {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        matches!(self, Self::Nvidia | Self::Hevc) && !Path::new(&root).join(r"System32\nvEncodeAPI64.dll").exists()
+    }
+
     pub fn format(self) -> &'static str {
         if self == Self::Hevc { "hevc" } else { "h264" }
     }

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::*;
@@ -111,9 +111,10 @@ impl AudioCapture {
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
         let thread = std::thread::spawn(move || {
-            if let Err(e) = unsafe { run(src.clone(), &ring, &stop2) } {
-                log(format!("audio {src:?} failed: {e}"));
-            }
+            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            keep_going(&stop2, std::time::Duration::from_secs(1), |e| log(format!("audio {src:?} failed, retrying: {e}")), || unsafe {
+                run(&src, &ring, &stop2)
+            });
         });
         AudioCapture { stop, thread: Some(thread) }
     }
@@ -123,6 +124,72 @@ impl AudioCapture {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+/// Run `capture` again whenever it ends before `stop`. Windows closes the
+/// stream when a device is unplugged, reset or changes format; the sound has
+/// to come back by itself. `report` hears about each different error once.
+fn keep_going<E: std::fmt::Display>(
+    stop: &AtomicBool,
+    pause: std::time::Duration,
+    report: impl Fn(&E),
+    mut capture: impl FnMut() -> Result<(), E>,
+) {
+    let mut last = String::new();
+    while !stop.load(Ordering::SeqCst) {
+        let began = std::time::Instant::now();
+        let result = capture();
+        // it worked for a while: the next failure is news again
+        if began.elapsed().as_secs() >= 10 {
+            last.clear();
+        }
+        if let Err(e) = result {
+            let text = e.to_string();
+            if text != last {
+                report(&e);
+                last = text;
+            }
+            let until = std::time::Instant::now() + pause;
+            while !stop.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+#[test]
+fn capture_restarts_until_stopped() {
+    let stop = AtomicBool::new(false);
+    let (mut runs, reports) = (0, std::cell::Cell::new(0));
+    keep_going(&stop, std::time::Duration::ZERO, |_: &&str| reports.set(reports.get() + 1), || {
+        runs += 1;
+        match runs {
+            1 | 2 => Err("device invalidated"),
+            3 => Ok(()), // default device changed
+            4 => Err("no device"),
+            _ => {
+                stop.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+    });
+    assert_eq!((runs, reports.get()), (5, 2));
+}
+
+/// Closes an event handle when the capture ends.
+struct Event(HANDLE);
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+unsafe fn default_id(flow: EDataFlow) -> Option<String> {
+    unsafe {
+        let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        en.GetDefaultAudioEndpoint(flow, eConsole).ok().map(|d| device_id(&d))
     }
 }
 
@@ -179,6 +246,7 @@ unsafe fn process_client(pid: u32) -> windows_core::Result<IAudioClient> {
                 "process loopback activation timed out",
             ));
         }
+        let _ = CloseHandle(event);
         log("audio: activation completed");
         let mut hr = windows_core::HRESULT(0);
         let mut unk: Option<windows_core::IUnknown> = None;
@@ -204,10 +272,17 @@ unsafe fn device_client(id: Option<&str>, flow: EDataFlow) -> windows_core::Resu
     }
 }
 
-unsafe fn run(src: AudioSource, ring: &Mutex<AudioRing>, stop: &AtomicBool) -> windows_core::Result<()> {
+/// Ok = stopped, or the Windows default device changed (start again on it).
+unsafe fn run(src: &AudioSource, ring: &Mutex<AudioRing>, stop: &AtomicBool) -> windows_core::Result<()> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let client = match &src {
+        // following the Windows default: notice when it becomes another device
+        let follow = match src {
+            AudioSource::Device(None) => Some(eRender),
+            AudioSource::Mic(None) => Some(eCapture),
+            _ => None,
+        };
+        let device = follow.and_then(|f| default_id(f));
+        let client = match src {
             AudioSource::Process(pid) => process_client(*pid)?,
             AudioSource::Device(id) => device_client(id.as_deref(), eRender)?,
             AudioSource::Mic(id) => device_client(id.as_deref(), eCapture)?,
@@ -237,16 +312,38 @@ unsafe fn run(src: AudioSource, ring: &Mutex<AudioRing>, stop: &AtomicBool) -> w
             None,
         )?;
         log("audio: initialized");
-        let event = CreateEventW(None, false, false, None)?;
-        client.SetEventHandle(event)?;
+        let event = Event(CreateEventW(None, false, false, None)?);
+        client.SetEventHandle(event.0)?;
         let cap: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
         log(format!("audio {src:?} started"));
 
         let mut logged_first = false;
+        let mut checked = std::time::Instant::now();
+        // test hook: act once as if the device had been reset
+        static FAIL_AFTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+        if let Some(s) = std::env::var("CLIPPER_AUDIO_FAIL").ok().and_then(|v| v.parse().ok()) {
+            let _ = FAIL_AFTER.compare_exchange(u64::MAX, s, Ordering::SeqCst, Ordering::SeqCst);
+        }
+        let began = checked;
         while !stop.load(Ordering::SeqCst) {
             // loopback stays quiet during silence; the timeout keeps us responsive
-            WaitForSingleObject(event, 100);
+            WaitForSingleObject(event.0, 100);
+            if FAIL_AFTER.load(Ordering::SeqCst) <= began.elapsed().as_secs() {
+                FAIL_AFTER.store(u64::MAX - 1, Ordering::SeqCst);
+                return Err(windows_core::Error::from_hresult(AUDCLNT_E_DEVICE_INVALIDATED));
+            }
+            if let Some(flow) = follow
+                && checked.elapsed().as_secs() >= 2
+            {
+                checked = std::time::Instant::now();
+                let now = default_id(flow);
+                if now.is_some() && now != device {
+                    let _ = client.Stop();
+                    log("audio: the Windows default device changed, following it");
+                    return Ok(());
+                }
+            }
             loop {
                 let n = cap.GetNextPacketSize()?;
                 if n == 0 {

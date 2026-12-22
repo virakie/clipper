@@ -73,6 +73,11 @@ impl VideoRing {
         }
     }
 
+    /// When the newest frame arrived (None = nothing buffered).
+    pub fn last_arrival(&self) -> Option<i64> {
+        if self.frames.is_empty() { None } else { self.arrivals.back().copied() }
+    }
+
     pub fn frame_time(&self, idx: u64) -> i64 {
         self.t0 + idx as i64 * TICKS_PER_SEC / self.fps as i64
     }

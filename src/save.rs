@@ -87,11 +87,18 @@ impl Queue {
         Self { tx: Some(tx), pending, worker: Some(worker) }
     }
 
+    /// Too many saves waiting? One key press may add several clips (see
+    /// App::save), so the limit is checked once per press.
+    pub fn full(&self, job: &SaveJob) -> bool {
+        let full = self.pending.load(Ordering::Acquire) >= 2;
+        if full {
+            report(job, Err("save queue full (2 clips pending)".into()));
+        }
+        full
+    }
+
     pub fn submit(&self, job: SaveJob, video: &Mutex<VideoRing>, audio: &Mutex<AudioRing>, mic: &Mutex<AudioRing>) {
         // Only the UI thread submits. Snapshot now, before the replay rolls over.
-        if self.pending.load(Ordering::Acquire) >= 2 {
-            return report(&job, Err("save queue full (2 clips pending)".into()));
-        }
         let Some(clip) = video.lock().unwrap().take_clip(job.seconds) else {
             return report(&job, Err("nothing buffered yet".into()));
         };
